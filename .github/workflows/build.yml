@@ -1,0 +1,29 @@
+name: APK derle
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+jobs:
+  apk:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Alt modulleri indir
+        run: |
+          git submodule update --init external/chiaki-ng native/third-party/opus
+          git -C external/chiaki-ng submodule update --init third-party/nanopb third-party/jerasure third-party/gf-complete third-party/curl
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Araclari kur
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build protobuf-compiler python3-protobuf
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "ndk;28.2.13676358" "cmake;3.22.1" >/dev/null
+      - name: Derle
+        run: sh gradlew assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chiaki-tv
+          path: app/build/outputs/apk/debug/app-debug.apk
