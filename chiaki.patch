@@ -1,0 +1,135 @@
+diff --git a/app/src/main/java/com/chiaking/tv/box/BoxFrameServer.kt b/app/src/main/java/com/chiaking/tv/box/BoxFrameServer.kt
+new file mode 100644
+index 0000000..7c9ad0f
+--- /dev/null
++++ b/app/src/main/java/com/chiaking/tv/box/BoxFrameServer.kt
+@@ -0,0 +1,106 @@
++// SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
++package com.chiaking.tv.box
++
++import android.graphics.Bitmap
++import android.os.Handler
++import android.os.HandlerThread
++import android.util.Log
++import android.view.PixelCopy
++import android.view.SurfaceView
++import java.io.ByteArrayOutputStream
++import java.io.DataOutputStream
++import java.net.ServerSocket
++import java.net.Socket
++import java.util.concurrent.CountDownLatch
++import java.util.concurrent.TimeUnit
++import kotlin.concurrent.thread
++
++/**
++ * Sends the game picture to the phone (CouchSubs) on the home network.
++ * Protocol: int length + JPEG, then the phone answers one byte before the next frame.
++ * Nothing is captured while no phone is connected.
++ */
++object BoxFrameServer {
++    const val PORT = 9741
++    private const val TAG = "BoxFrameServer"
++    private const val WIDTH = 1280
++    private const val HEIGHT = 720
++    private const val INTERVAL_MS = 250L
++
++    @Volatile private var view: SurfaceView? = null
++    @Volatile private var started = false
++
++    fun attach(surfaceView: SurfaceView) {
++        view = surfaceView
++        start()
++    }
++
++    fun detach(surfaceView: SurfaceView) {
++        if(view === surfaceView) view = null
++    }
++
++    @Synchronized private fun start() {
++        if(started) return
++        started = true
++        thread(name = "box-server", isDaemon = true) {
++            try {
++                ServerSocket(PORT).use { server ->
++                    while(true) serve(server.accept())
++                }
++            } catch(e: Exception) {
++                Log.e(TAG, "server stopped", e)
++                started = false
++            }
++        }
++    }
++
++    private fun serve(socket: Socket) {
++        // Only one phone at a time; home network addresses only.
++        if(!socket.inetAddress.isSiteLocalAddress) {
++            socket.close()
++            return
++        }
++        val copyThread = HandlerThread("box-copy").apply { start() }
++        val handler = Handler(copyThread.looper)
++        val bitmap = Bitmap.createBitmap(WIDTH, HEIGHT, Bitmap.Config.ARGB_8888)
++        val jpeg = ByteArrayOutputStream(256 * 1024)
++        try {
++            socket.use {
++                it.soTimeout = 10_000
++                val out = DataOutputStream(it.getOutputStream().buffered())
++                val input = it.getInputStream()
++                while(true) {
++                    val begin = System.currentTimeMillis()
++                    jpeg.reset()
++                    if(capture(bitmap, handler)) bitmap.compress(Bitmap.CompressFormat.JPEG, 85, jpeg)
++                    // Length 0 keeps the connection alive while no game is on screen.
++                    out.writeInt(jpeg.size())
++                    jpeg.writeTo(out)
++                    out.flush()
++                    if(input.read() < 0) break
++                    Thread.sleep((INTERVAL_MS - (System.currentTimeMillis() - begin)).coerceAtLeast(10L))
++                }
++            }
++        } catch(e: Exception) {
++            Log.i(TAG, "phone disconnected: ${e.message}")
++        } finally {
++            copyThread.quitSafely()
++        }
++    }
++
++    private fun capture(bitmap: Bitmap, handler: Handler): Boolean {
++        val surfaceView = view ?: return false
++        if(!surfaceView.holder.surface.isValid) return false
++        val done = CountDownLatch(1)
++        var ok = false
++        return try {
++            PixelCopy.request(surfaceView, bitmap, { result ->
++                ok = result == PixelCopy.SUCCESS
++                done.countDown()
++            }, handler)
++            done.await(1, TimeUnit.SECONDS) && ok
++        } catch(e: IllegalArgumentException) {
++            false
++        }
++    }
++}
+diff --git a/app/src/main/java/com/chiaking/tv/ui/screens/stream/StreamScreen.kt b/app/src/main/java/com/chiaking/tv/ui/screens/stream/StreamScreen.kt
+index d5bd5bf..6dc2935 100644
+--- a/app/src/main/java/com/chiaking/tv/ui/screens/stream/StreamScreen.kt
++++ b/app/src/main/java/com/chiaking/tv/ui/screens/stream/StreamScreen.kt
+@@ -28,6 +28,7 @@ import androidx.compose.ui.res.stringResource
+ import androidx.compose.ui.unit.dp
+ import androidx.compose.ui.viewinterop.AndroidView
+ import com.chiaking.tv.R
++import com.chiaking.tv.box.BoxFrameServer
+ import com.chiaking.tv.common.settings.Preferences
+ import com.chiaking.tv.session.StreamSession
+ import com.chiaking.tv.session.StreamStateConnected
+@@ -143,8 +144,10 @@ internal fun StreamScreen(
+ 				factory = { context ->
+ 					SurfaceView(context).also {
+ 						session.attachToSurfaceView(it)
++						BoxFrameServer.attach(it)
+ 					}
+ 				},
++				onRelease = { BoxFrameServer.detach(it) },
+ 				modifier = Modifier
+ 					.size(vw, vh)
+ 					.align(Alignment.Center)

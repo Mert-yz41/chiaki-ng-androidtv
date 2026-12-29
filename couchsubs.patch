@@ -1,0 +1,272 @@
+diff --git a/couchsubs-android/app/src/main/AndroidManifest.xml b/couchsubs-android/app/src/main/AndroidManifest.xml
+index 35f6581..bdd05f7 100644
+--- a/couchsubs-android/app/src/main/AndroidManifest.xml
++++ b/couchsubs-android/app/src/main/AndroidManifest.xml
+@@ -58,6 +58,15 @@
+                 android:resource="@xml/log_paths" />
+         </provider>
+         <!-- Resim içinde resim ("Arka planda sürdür"): pencereye geçerken etkinlik yeniden kurulmaz. -->
++        <activity
++            android:name=".box.BoxActivity"
++            android:label="CouchSubs Box"
++            android:exported="true">
++            <intent-filter>
++                <action android:name="android.intent.action.MAIN" />
++                <category android:name="android.intent.category.LAUNCHER" />
++            </intent-filter>
++        </activity>
+         <activity
+             android:name=".ui.MainActivity"
+             android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation"
+diff --git a/couchsubs-android/app/src/main/java/com/couchsubs/mobile/CouchSubsApp.kt b/couchsubs-android/app/src/main/java/com/couchsubs/mobile/CouchSubsApp.kt
+index ac49235..514eb04 100644
+--- a/couchsubs-android/app/src/main/java/com/couchsubs/mobile/CouchSubsApp.kt
++++ b/couchsubs-android/app/src/main/java/com/couchsubs/mobile/CouchSubsApp.kt
+@@ -24,6 +24,7 @@ class CouchSubsApp : Application() {
+     override fun onCreate() {
+         super.onCreate()
+         Services.init(this)
++        com.couchsubs.mobile.box.BoxMode.install(this)
+     }
+ }
+ 
+diff --git a/couchsubs-android/app/src/main/java/com/couchsubs/mobile/box/BoxFrameSource.kt b/couchsubs-android/app/src/main/java/com/couchsubs/mobile/box/BoxFrameSource.kt
+new file mode 100644
+index 0000000..519673d
+--- /dev/null
++++ b/couchsubs-android/app/src/main/java/com/couchsubs/mobile/box/BoxFrameSource.kt
+@@ -0,0 +1,116 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++package com.couchsubs.mobile.box
++
++import android.graphics.Bitmap
++import android.graphics.BitmapFactory
++import android.util.Log
++import com.couchsubs.mobile.remoteplay.ChromaPlanes
++import com.couchsubs.mobile.remoteplay.FrameSource
++import com.couchsubs.mobile.remoteplay.SessionState
++import com.couchsubs.mobile.remoteplay.VideoFrame
++import java.io.DataInputStream
++import java.net.InetSocketAddress
++import java.net.Socket
++import java.nio.ByteBuffer
++
++/** PS5 yerine TV box'taki Chiaki TV'den gelen kareleri okuma hattına verir (int uzunluk + JPEG, ardından 1 bayt onay). */
++class BoxFrameSource(
++    private val host: String,
++    private val onFrame: (VideoFrame) -> Unit,
++    private val onState: (SessionState) -> Unit,
++) : FrameSource {
++    companion object {
++        const val PORT = 9741
++        private const val TAG = "BoxFrameSource"
++    }
++
++    @Volatile private var running = false
++    @Volatile private var socket: Socket? = null
++    @Volatile override var framesReceived = 0L
++        private set
++    private var thread: Thread? = null
++    private var pixels = IntArray(0)
++    private var yuv = ByteArray(0)
++    private var buffer: ByteBuffer? = null
++
++    override fun start() {
++        running = true
++        thread = Thread(::run, "CouchSubs box frames").apply { isDaemon = true; start() }
++    }
++
++    override fun dispose() {
++        running = false
++        thread?.interrupt()
++        // Bloklayan okumayı bırakır.
++        runCatching { socket?.close() }
++    }
++
++    private fun run() {
++        var data = ByteArray(0)
++        while (running) {
++            try {
++                Socket().use { s ->
++                    socket = s
++                    s.connect(InetSocketAddress(host, PORT), 5_000)
++                    s.soTimeout = 10_000
++                    val input = DataInputStream(s.getInputStream().buffered())
++                    val output = s.getOutputStream()
++                    onState(SessionState.Streaming)
++                    while (running) {
++                        val size = input.readInt()
++                        require(size in 0..4_000_000) { "bad frame size $size" }
++                        if (size > 0) {
++                            if (data.size < size) data = ByteArray(size)
++                            input.readFully(data, 0, size)
++                            deliver(data, size)
++                        }
++                        output.write(1)
++                        output.flush()
++                    }
++                }
++            } catch (error: Exception) {
++                if (running) Log.w(TAG, "box connection: ${error.message}")
++            }
++            try {
++                if (running) Thread.sleep(2_000)
++            } catch (error: InterruptedException) {
++                return
++            }
++        }
++    }
++
++    /** JPEG → I420 (Y, U, V), okuma hattının beklediği düzen. */
++    private fun deliver(data: ByteArray, size: Int) {
++        val bitmap: Bitmap = BitmapFactory.decodeByteArray(data, 0, size) ?: return
++        val w = bitmap.width and 1.inv()
++        val h = bitmap.height and 1.inv()
++        if (pixels.size != w * h) {
++            pixels = IntArray(w * h)
++            yuv = ByteArray(w * h * 3 / 2)
++            buffer = ByteBuffer.allocateDirect(yuv.size)
++        }
++        bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
++        bitmap.recycle()
++        var u = w * h
++        var v = u + w * h / 4
++        for (y in 0 until h) {
++            for (x in 0 until w) {
++                val p = pixels[y * w + x]
++                val r = (p shr 16) and 0xff
++                val g = (p shr 8) and 0xff
++                val b = p and 0xff
++                yuv[y * w + x] = (((66 * r + 129 * g + 25 * b + 128) shr 8) + 16).toByte()
++                if (y and 1 == 0 && x and 1 == 0) {
++                    yuv[u++] = (((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128).toByte()
++                    yuv[v++] = (((112 * r - 94 * g - 18 * b + 128) shr 8) + 128).toByte()
++                }
++            }
++        }
++        val out = buffer ?: return
++        out.clear()
++        out.put(yuv)
++        out.clear()
++        framesReceived++
++        onFrame(VideoFrame(out, w, h, w, chroma = ChromaPlanes.after(out, w, h)))
++    }
++}
+diff --git a/couchsubs-android/app/src/main/java/com/couchsubs/mobile/box/BoxMode.kt b/couchsubs-android/app/src/main/java/com/couchsubs/mobile/box/BoxMode.kt
+new file mode 100644
+index 0000000..648803c
+--- /dev/null
++++ b/couchsubs-android/app/src/main/java/com/couchsubs/mobile/box/BoxMode.kt
+@@ -0,0 +1,77 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++package com.couchsubs.mobile.box
++
++import android.app.Activity
++import android.content.Context
++import android.content.Intent
++import android.os.Bundle
++import android.text.InputType
++import android.widget.Button
++import android.widget.EditText
++import android.widget.LinearLayout
++import android.widget.TextView
++import com.couchsubs.mobile.Services
++import com.couchsubs.mobile.remoteplay.FrameSourceFactory
++import com.couchsubs.mobile.remoteplay.FrameSources
++import com.couchsubs.mobile.remoteplay.RegisteredConsole
++import com.couchsubs.mobile.ui.MainActivity
++
++object BoxMode {
++    /** PS5 yerine geçen sahte eşlemenin adresi. */
++    private const val PLACEHOLDER = "box.invalid"
++
++    private fun prefs(context: Context) = context.getSharedPreferences("box", Context.MODE_PRIVATE)
++
++    fun host(context: Context): String? = prefs(context).getString("host", null)?.takeIf { it.isNotBlank() }
++
++    fun save(context: Context, host: String) {
++        prefs(context).edit().putString("host", host.trim()).apply()
++        install(context)
++    }
++
++    fun install(context: Context) {
++        val host = host(context)
++        val settings = Services.settings
++        if (host == null) {
++            FrameSources.replacement = null
++            if (settings.console?.host == PLACEHOLDER) {
++                settings.console = null
++                if (settings.accountId?.all { it == 0.toByte() } == true) settings.accountId = null
++            }
++            return
++        }
++        // Çeviri hizmeti eşlenmiş bir PS5 bekler; box kipinde kullanılmayan bir yer tutucu yeter.
++        if (settings.accountId == null) settings.accountId = ByteArray(8)
++        if (settings.console == null) settings.console = RegisteredConsole(PLACEHOLDER, "TV box", ByteArray(16), ByteArray(16))
++        FrameSources.replacement = FrameSourceFactory { _, onFrame, onState -> BoxFrameSource(host, onFrame, onState) }
++    }
++}
++
++/** Ayrı simge: "CouchSubs Box". Box'ın ev ağındaki adresi burada yazılır. */
++class BoxActivity : Activity() {
++    override fun onCreate(savedInstanceState: Bundle?) {
++        super.onCreate(savedInstanceState)
++        val pad = (24 * resources.displayMetrics.density).toInt()
++        val label = TextView(this).apply { text = "TV box IP adresi (ör. 192.168.1.50). Boş bırakırsanız box kipi kapanır." }
++        val input = EditText(this).apply {
++            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
++            setText(BoxMode.host(this@BoxActivity).orEmpty())
++        }
++        val button = Button(this).apply {
++            text = "Kaydet ve CouchSubs'ı aç"
++            setOnClickListener {
++                BoxMode.save(this@BoxActivity, input.text.toString())
++                startActivity(Intent(this@BoxActivity, MainActivity::class.java)
++                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
++                finish()
++            }
++        }
++        setContentView(LinearLayout(this).apply {
++            orientation = LinearLayout.VERTICAL
++            setPadding(pad, pad * 3, pad, pad)
++            addView(label)
++            addView(input)
++            addView(button)
++        })
++    }
++}
+diff --git a/couchsubs-android/app/src/main/java/com/couchsubs/mobile/service/TranslationService.kt b/couchsubs-android/app/src/main/java/com/couchsubs/mobile/service/TranslationService.kt
+index 9f64a0b..dca9e70 100644
+--- a/couchsubs-android/app/src/main/java/com/couchsubs/mobile/service/TranslationService.kt
++++ b/couchsubs-android/app/src/main/java/com/couchsubs/mobile/service/TranslationService.kt
+@@ -1145,7 +1145,9 @@ class TranslationService : Service() {
+         }
+ 
+         // Klipten okunan satırlar ortak havuza gönderilmez (oyun yazısı değildir).
+-        readsGame = replacement == null
++        // Box kipinde kareler gerçek oyundur: oyun tanıma, GTA 6 okumaları ve havuz PS5'teki gibi çalışır.
++        val fromBox = !demo && com.couchsubs.mobile.box.BoxMode.host(this) != null
++        readsGame = replacement == null || fromBox
+         val linePool = LinePool(File(filesDir, "line-pool.json"), "CouchSubs Android ${BuildConfig.VERSION_NAME}",
+             enabled = settings.sharePool && readsGame)
+         // Havuz kapalıyken önceki oturumdan kalan satırlar da silinir (kapatılınca hiçbir şey gitmez; iPhone ile aynı).
+@@ -1366,7 +1368,7 @@ class TranslationService : Service() {
+         }
+         // Oynanan oyun (PS5'in bildirdiği, kullanıcının seçtiği ya da paketten tanınan; bkz. PlayedGame): havuza giden
+         // satırlar bu oyunla gider. Klipte oyun aranmaz, sorulmaz.
+-        if (replacement == null) {
++        if (replacement == null || fromBox) {
+             PlayedGame.packTitles = { packTitles?.filterKeys { it != GameSense.GENERAL_PACK }?.values?.toList() ?: emptyList() }
+             // Elle seçilen oyunda satırlar yalnız o oyunun paketinde aranır, paketi yoksa hiç aranmaz (#218).
+             PlayedGame.packs = library
+@@ -1391,7 +1393,9 @@ class TranslationService : Service() {
+             // Oyun iki dakikada tanınmazsa kart açılır (ayar ve ortak havuz açıksa, oturumda bir kez).
+             background.scheduleWithFixedDelay({ PlayedGame.checkAsk(System.currentTimeMillis()) }, 15, 15, TimeUnit.SECONDS)
+             // Bağlıyken iki dakikada bir PS5'e çalışan oyun sorulur (Xbox'ta bu soru yok; oyun paketten tanınır).
+-            if (xboxConsole == null) background.scheduleWithFixedDelay({
++            // Box kipinde PS5'e sorulamaz; oyun sabit seçilir.
++            if (fromBox) PlayedGame.choose("GTA 6")
++            if (xboxConsole == null && !fromBox) background.scheduleWithFixedDelay({
+                 try {
+                     // Her yoklamada güncel kayıt kullanılır (oturum PS5'i yeni adreste bulmuş olabilir); yanıt yoksa PS5 ağda
+                     // kimliğiyle aranır ve kayıt güncellenir.
