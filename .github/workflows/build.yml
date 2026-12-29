@@ -36,25 +36,31 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: ben
+
       - uses: actions/checkout@v4
         with:
           repository: yorulmazsinan/couchsubs
           ref: v0.1.0-beta.135
           path: couchsubs
+
       - name: Degisikligi uygula
         run: git -C couchsubs apply ../ben/couchsubs.patch
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.11.1
-      -       - name: Derle
+
+      - name: Derle
         working-directory: couchsubs/couchsubs-android
         env:
           PACKS_APP_SECRET: ${{ secrets.PACKS_APP_SECRET }}
         run: gradle :app:assembleDebug -Pcouchsubs.skipNative=true --no-daemon
+
       - uses: actions/upload-artifact@v4
         with:
           name: telefon-couchsubs
